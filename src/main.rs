@@ -627,6 +627,9 @@ fn main() {
         std::process::exit(1);
     });
     let db_path = std::env::var("DB_PATH").unwrap_or_else(|_| "oqish.db".into());
+    if let Some(dir) = std::path::Path::new(&db_path).parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(dir);
+    }
     let db = Db::open(&db_path).unwrap_or_else(|e| {
         eprintln!("Ma'lumotlar bazasini ochib bo'lmadi ({db_path}): {e}");
         std::process::exit(1);

@@ -47,6 +47,12 @@ Guruhda sozlash buyruqlarini faqat adminlar bera oladi. Eslatmaga javob qilib so
    docker run -d --restart=always -e BOT_TOKEN=... -v oqish-data:/data oqish
    ```
 
+   Railway: `BOT_TOKEN` o'zgaruvchisini qo'shing va `/data` ga Volume ulang (ma'lumotlar saqlanib qolishi uchun).
+
+   ```bash
+   # (Railway uchun buyruq kerak emas)
+   ```
+
 3. Botga `/kitob`, keyin `/sozlash` yuboring.
 
 | O'zgaruvchi | Standart | |
