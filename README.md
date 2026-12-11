@@ -36,6 +36,7 @@ bitta kichik binar fayl, kam xotira, tashqi framework yo'q.
 | `/vaqt 20:00` | Kechki so'rov vaqti (admin) |
 | `/takror 2` | Qayta so'rash oralig'i, soat (admin) |
 | `/tugash 23` | Shu soatdan keyin bugunga so'ramaslik (admin) |
+| `/kun 3` | Bugun rejaning nechanchi kuni — umumiy jadval shundan hisoblanadi (admin) |
 | `/zona +5` | Vaqt zonasi (admin) |
 
 ## Ishga tushirish

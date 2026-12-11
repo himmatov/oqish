@@ -51,23 +51,31 @@ fn progress_bar(m: &Member, total: i64) -> String {
     "▰".repeat(filled as usize) + &"▱".repeat((width - filled) as usize)
 }
 
-fn pace_text(m: &Member, chat: &Chat, today: NaiveDate) -> String {
-    let target = chat.daily_target();
-    if target == 0 {
-        return String::new();
-    }
-    let diff = m.current_page - m.expected_page(today, target, chat.total_pages);
-    match diff {
-        0 => "✅ aynan rejada".into(),
-        d if d > 0 => format!("🚀 rejadan {d} sahifa oldinda"),
-        d => format!("⚠️ rejadan {} sahifa ortda", -d),
+/// A'zo shu kun oxirigacha qaysi sahifaga yetishi kerak.
+/// Odatda guruhning umumiy jadvali; kitobni tugatib qaytadan boshlaganlar uchun o'z jadvali.
+fn goal_for(m: &Member, chat: &Chat, day: NaiveDate) -> i64 {
+    match chat.goal(day) {
+        Some(g) if m.finished_count == 0 => g,
+        _ => m.expected_page(day, chat.daily_target(), chat.total_pages),
     }
 }
 
-/// Kechagi kungacha to'planib qolgan qarz (sahifa).
-fn debt(m: &Member, chat: &Chat, today: NaiveDate) -> i64 {
-    let target = chat.daily_target();
-    (m.expected_page(today - Duration::days(1), target, chat.total_pages) - m.current_page).max(0)
+fn pace_text(m: &Member, chat: &Chat, today: NaiveDate) -> String {
+    if chat.daily_target() == 0 {
+        return String::new();
+    }
+    let goal = goal_for(m, chat, today);
+    let yesterday = goal_for(m, chat, today - Duration::days(1));
+    let cur = m.current_page;
+    if cur < yesterday {
+        format!("⚠️ rejadan {} sahifa ortda (bugun {goal}-sahifagacha o'qish kerak)", yesterday - cur)
+    } else if cur < goal {
+        format!("🎯 bugungi maqsad {goal}-sahifa — yana {} sahifa", goal - cur)
+    } else if cur == goal {
+        "✅ bugungi vazifa bajarilgan".into()
+    } else {
+        format!("🚀 rejadan {} sahifa oldinda", cur - goal)
+    }
 }
 
 fn parse_offset(s: &str) -> Option<i64> {
@@ -391,6 +399,29 @@ impl Bot {
                     }
                 }
             }
+            "kun" => {
+                if !self.require_admin(cx, from.id)? {
+                    return Ok(());
+                }
+                let chat = self.chat(cx)?;
+                match arg_num(0) {
+                    Some(d) if (1..=3650).contains(&d) => {
+                        let today = now_in(&chat).date_naive();
+                        let start = today - Duration::days(d - 1);
+                        self.db.set_chat(chat.id, "start_date", &start.format("%Y-%m-%d").to_string()).map_err(err)?;
+                        let chat = self.chat(cx)?;
+                        let goal = chat.goal(today).unwrap_or(0);
+                        self.reply(
+                            cx,
+                            &format!(
+                                "📅 Bugun {d}-kun (1-kun: {}).\n🎯 Bugun kechgacha hamma {goal}-sahifaga yetishi kerak.",
+                                start.format("%d.%m.%Y")
+                            ),
+                        )
+                    }
+                    _ => self.reply(cx, "Bugun rejaning nechanchi kuni? Masalan: <code>/kun 3</code>"),
+                }
+            }
             "tugash" => {
                 if !self.require_admin(cx, from.id)? {
                     return Ok(());
@@ -435,10 +466,20 @@ impl Bot {
                     Some(p) if (0..=chat.total_pages).contains(&p) => {
                         let now = now_in(&chat);
                         let today = now.date_naive();
-                        self.db.join(chat.id, from.id, &from.display_name(), today).map_err(err)?;
+                        let (m, _) = self.db.join(chat.id, from.id, &from.display_name(), today).map_err(err)?;
+                        // Oldin hisobot bergan bo'lsa va oldinga siljigan bo'lsa — bu bugungi o'qish.
+                        let history = self.db.has_history_before(chat.id, from.id, today).map_err(err)?;
+                        if history && p > m.current_page {
+                            return self.record(cx, from, p - m.current_page);
+                        }
                         self.db.set_page(chat.id, from.id, p).map_err(err)?;
-                        self.db.add_report(chat.id, from.id, today, 0, &now.to_rfc3339(), chat.total_pages).map_err(err)?;
-                        self.reply(cx, &format!("📍 Belgilandi: {p}-sahifa. Qoldi {} sahifa.", chat.total_pages - p))
+                        let m = self.db.member(chat.id, from.id).map_err(err)?.expect("a'zo mavjud");
+                        let mut t = format!("📍 Belgilandi: {p}-sahifa. Qoldi {} sahifa.", chat.total_pages - p);
+                        let pace = pace_text(&m, &chat, today);
+                        if !pace.is_empty() {
+                            t.push_str(&format!("\n{pace}"));
+                        }
+                        self.reply(cx, &t)
                     }
                     _ => self.reply(cx, &format!("Hozir nechanchi sahifadasiz? Masalan: <code>/sahifa 120</code> (0–{})", chat.total_pages)),
                 }
@@ -529,6 +570,9 @@ impl Bot {
         let mut t = String::from("📚 <b>Kunlik o'qish</b>\n\n");
         if chat.has_plan() {
             t.push_str(&format!("🎯 Reja: {}\n", chat.plan_text()));
+            if let (Some(d), Some(g)) = (chat.day_number(today), chat.goal(today)) {
+                t.push_str(&format!("📅 Bugun {d}-kun · maqsad: {g}-sahifagacha\n"));
+            }
             t.push_str(&format!("👥 Ishtirokchilar: {}\n", members.len()));
             if !members.is_empty() {
                 t.push_str(&format!("✅ Bugun belgilagan: {}/{}\n", members.len() - pending, members.len()));
@@ -578,12 +622,17 @@ impl Bot {
             "⚙️ <b>Sozlamalar</b>\n\n\
              📘 Kitob: {book}\n\
              🎯 Reja: {}\n\
+             📅 {}\n\
              🌅 Ertalabki xabar: {morning}\n\
              🌙 Kechki so'rov: {}\n\
              🔁 Qayta so'rash: {repeat} (soat {}:00 gacha)\n\
              🕐 Vaqt zonasi: {}\n\n\
-             <i>Kitob hajmini o'zgartirish: /kitob 300</i>",
+             <i>Kitob hajmi: /kitob 300 · bugungi kunni to'g'rilash: /kun 3</i>",
             chat.plan_text(),
+            chat
+                .day_number(now_in(&chat).date_naive())
+                .map(|d| format!("Bugun {d}-kun"))
+                .unwrap_or_else(|| "Boshlanish kuni belgilanmagan (/kun 1)".into()),
             chat.remind_time,
             chat.until_hour,
             format_offset(chat.utc_offset_min)
@@ -600,7 +649,11 @@ impl Bot {
             return self.show(cx, "Hali hech kim qo'shilmagan. <b>➕ Qo'shilish</b> tugmasini bosing.", menu_kb());
         }
         let today = now_in(&chat).date_naive();
-        let mut lines = vec![format!("📊 <b>Umumiy holat</b>\n🎯 {}", chat.plan_text()), String::new()];
+        let mut head = format!("📊 <b>Umumiy holat</b>\n🎯 {}", chat.plan_text());
+        if let (Some(d), Some(g)) = (chat.day_number(today), chat.goal(today)) {
+            head.push_str(&format!("\n📅 Bugun {d}-kun · maqsad: {g}-sahifagacha"));
+        }
+        let mut lines = vec![head, String::new()];
         let mut answered = 0;
         for (i, m) in members.iter().enumerate() {
             let p = self.db.pages_on(chat.id, m.user_id, today).map_err(err)?;
@@ -688,6 +741,10 @@ impl Bot {
             return Ok(format!("Noto'g'ri qiymat. Kunlar 1–3650, sahifalar 1–{} oralig'ida bo'lsin.", chat.total_pages));
         }
         self.db.set_plan(chat_id, mode, v).map_err(err)?;
+        if chat.start_date.is_none() {
+            let today = now_in(&chat).date_naive().format("%Y-%m-%d").to_string();
+            self.db.set_chat(chat_id, "start_date", &today).map_err(err)?;
+        }
         let chat = self.db.chat(chat_id, None).map_err(err)?;
         Ok(format!("✅ Reja: {}.\nIshtirokchilar /menu dagi ➕ Qo'shilish tugmasini bossin.", chat.plan_text()))
     }
@@ -755,9 +812,8 @@ impl Bot {
         let mut t = if pages == 0 {
             format!("📝 {name}, bugun o'qilmadi deb belgiladim.\nHech gap yo'q — ertaga davom etamiz 💪\n")
         } else {
-            let today_total = self.db.pages_on(chat.id, user.id, today).map_err(err)?.unwrap_or(0);
             let mut s = format!("✅ <b>{name}</b> — bugun +{} sahifa\n", m.current_page - before);
-            if target > 0 && today_total >= target {
+            if target > 0 && m.current_page >= goal_for(&m, &chat, today) {
                 s.push_str("🌟 Bugungi vazifa bajarildi! Zo'r natija!\n");
             }
             s
@@ -861,15 +917,26 @@ impl Bot {
         if members.is_empty() {
             return Ok(());
         }
-        let mut t = String::from("🌅 <b>Xayrli tong!</b>\n\n📋 Bugungi vazifalar:\n");
+        let mut t = String::from("🌅 <b>Xayrli tong!</b>\n");
+        if let (Some(d), Some(g)) = (chat.day_number(today), chat.goal(today)) {
+            t.push_str(&format!("📅 Bugun {d}-kun · maqsad: {g}-sahifagacha\n"));
+        }
+        t.push_str("\n📋 Bugungi vazifalar:\n");
         for m in &members {
-            let d = debt(m, chat, today);
-            let pages = (target + d).min(m.remaining(total));
-            let from = m.current_page + 1;
-            let to = m.current_page + pages;
-            t.push_str(&format!("• {} — <b>{pages} sahifa</b> ({from}–{to})", mention(m.user_id, &m.name)));
-            if d > 0 {
-                t.push_str(&format!(" · {d} tasi kechagidan"));
+            let goal = goal_for(m, chat, today);
+            let pages = goal - m.current_page;
+            if pages <= 0 {
+                t.push_str(&format!("• {} — ✅ bugungi vazifa bajarilgan\n", mention(m.user_id, &m.name)));
+                continue;
+            }
+            t.push_str(&format!(
+                "• {} — <b>{pages} sahifa</b> ({}–{goal})",
+                mention(m.user_id, &m.name),
+                m.current_page + 1
+            ));
+            let behind = pages - target;
+            if behind > 0 {
+                t.push_str(&format!(" · {behind} tasi oldingi kunlardan"));
             }
             t.push('\n');
         }
@@ -977,6 +1044,7 @@ mod tests {
             last_remind_at: None,
             morning_time: Some("06:00".into()),
             last_morning_on: None,
+            start_date: NaiveDate::from_ymd_opt(2026, 12, 9),
         }
     }
 
@@ -1014,24 +1082,30 @@ mod tests {
 
     #[test]
     fn plan_math() {
-        let c = chat();
-        assert_eq!(c.daily_target(), 21);
-        let m = Member {
+        let mut c = chat();
+        c.mode = Some("sahifa".into());
+        c.plan_value = Some(10);
+        let d = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        // 9-dekabr 1-kun: 11-dekabr = 3-kun, maqsad 30-sahifa.
+        assert_eq!(c.day_number(d(11)), Some(3));
+        assert_eq!(c.goal(d(11)), Some(30));
+        let mut m = Member {
             user_id: 1,
             name: "A".into(),
-            current_page: 21,
+            current_page: 26,
             finished_count: 0,
-            started_on: NaiveDate::from_ymd_opt(2026, 12, 11).unwrap(),
+            started_on: d(11),
             active: true,
         };
-        let day2 = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
-        let day3 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
-        assert_eq!(m.expected_page(day2, 21, 604), 42);
-        assert_eq!(m.remaining(604), 583);
-        assert_eq!(m.days_left(21, 604), 28);
-        assert_eq!(pace_text(&m, &c, day2), "⚠️ rejadan 21 sahifa ortda");
-        assert_eq!(debt(&m, &c, day2), 0);
-        assert_eq!(debt(&m, &c, day3), 21);
+        assert_eq!(goal_for(&m, &c, d(11)), 30);
+        assert_eq!(pace_text(&m, &c, d(11)), "🎯 bugungi maqsad 30-sahifa — yana 4 sahifa");
+        m.current_page = 15;
+        assert_eq!(pace_text(&m, &c, d(11)), "⚠️ rejadan 5 sahifa ortda (bugun 30-sahifagacha o'qish kerak)");
+        m.current_page = 30;
+        assert_eq!(pace_text(&m, &c, d(11)), "✅ bugungi vazifa bajarilgan");
+        m.current_page = 35;
+        assert_eq!(pace_text(&m, &c, d(11)), "🚀 rejadan 5 sahifa oldinda");
+        assert_eq!(m.remaining(604), 569);
     }
 
     #[test]

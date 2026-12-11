@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS chats (
     utc_offset_min INTEGER NOT NULL DEFAULT 300,
     last_remind_at TEXT,
     morning_time   TEXT DEFAULT '06:00',
-    last_morning_on TEXT
+    last_morning_on TEXT,
+    start_date     TEXT
 );
 CREATE TABLE IF NOT EXISTS members (
     chat_id        INTEGER NOT NULL,
@@ -59,6 +60,8 @@ pub struct Chat {
     /// Ertalabki vazifa xabari vaqti; `None` — o'chirilgan.
     pub morning_time: Option<String>,
     pub last_morning_on: Option<String>,
+    /// Guruh rejasi boshlangan kun (1-kun).
+    pub start_date: Option<NaiveDate>,
 }
 
 impl Chat {
@@ -75,6 +78,9 @@ impl Chat {
             last_remind_at: r.get("last_remind_at")?,
             morning_time: r.get("morning_time")?,
             last_morning_on: r.get("last_morning_on")?,
+            start_date: r
+                .get::<_, Option<String>>("start_date")?
+                .and_then(|d| NaiveDate::parse_from_str(&d, DAY).ok()),
         })
     }
 
@@ -89,6 +95,16 @@ impl Chat {
         }
         let v = self.plan_value.unwrap_or(0);
         if self.mode.as_deref() == Some("sahifa") { v } else { ceil_div(self.total_pages, v) }
+    }
+
+    /// Bugun rejaning nechanchi kuni (1 dan boshlab).
+    pub fn day_number(&self, today: NaiveDate) -> Option<i64> {
+        self.start_date.map(|s| ((today - s).num_days() + 1).max(0))
+    }
+
+    /// Umumiy jadval bo'yicha shu kun oxirigacha yetiladigan sahifa.
+    pub fn goal(&self, day: NaiveDate) -> Option<i64> {
+        self.day_number(day).map(|d| (d * self.daily_target()).min(self.total_pages))
     }
 
     pub fn plan_text(&self) -> String {
@@ -161,6 +177,7 @@ impl Db {
         // Eski bazalar uchun yangi ustunlar (bor bo'lsa xato beradi — e'tiborsiz).
         let _ = c.execute("ALTER TABLE chats ADD COLUMN morning_time TEXT DEFAULT '06:00'", []);
         let _ = c.execute("ALTER TABLE chats ADD COLUMN last_morning_on TEXT", []);
+        let _ = c.execute("ALTER TABLE chats ADD COLUMN start_date TEXT", []);
         Ok(Db { c })
     }
 
@@ -282,6 +299,15 @@ impl Db {
             params![total, pages, chat, user],
         )?;
         Ok(self.member(chat, user)?.expect("a'zo mavjud"))
+    }
+
+    /// Bugundan oldin hisobot bergan-bermaganini bildiradi.
+    pub fn has_history_before(&self, chat: i64, user: i64, day: NaiveDate) -> rusqlite::Result<bool> {
+        self.c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM reports WHERE chat_id = ?1 AND user_id = ?2 AND day < ?3)",
+            params![chat, user, day.format(DAY).to_string()],
+            |r| r.get(0),
+        )
     }
 
     pub fn pages_on(&self, chat: i64, user: i64, day: NaiveDate) -> rusqlite::Result<Option<i64>> {
