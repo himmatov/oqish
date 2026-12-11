@@ -1,13 +1,13 @@
 //! Kunlik o'qish rejasini kuzatuvchi Telegram bot.
 //!
-//! Har kuni belgilangan vaqtda a'zolardan bugun necha sahifa o'qiganini so'raydi,
-//! javob bermaguncha bir necha soatda qayta eslatadi, har kimning qayerga
-//! kelganini eslab qoladi va qancha qolganini aytadi.
+//! Har tong a'zolarga bugungi vazifasini yuboradi, kechqurun necha sahifa
+//! o'qilganini so'raydi va javob bermaguncha bir necha soatda qayta eslatadi.
+//! Har kimning qayerga kelganini eslab qoladi va qancha qolganini aytadi.
 
 mod db;
 mod tg;
 
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveTime, Timelike, Utc};
 use db::{Chat, Db, Member};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -16,30 +16,16 @@ use tg::{Api, ApiError, CallbackQuery, ChatInfo, Message, User};
 /// Bitta sahifa soni uchun ruxsat etilgan eng katta qiymat.
 const MAX_PAGES: i64 = 100_000;
 
-const HELP: &str = "📚 <b>Kunlik o'qish kuzatuvchisi</b>
-
-Har kuni belgilangan vaqtda bugun necha sahifa o'qiganingizni so'rayman. Javob bermaguncha bir necha soatda qayta eslataman. Qayerga kelganingizni eslab qolaman va qancha qolganini aytib turaman.
-
-<b>Sozlash</b> (guruhda — faqat adminlar):
-/kitob 300 — kitob necha sahifa
-/sozlash — rejani tugma bilan tanlash
-/reja kun 30 — 30 kunda tugatish
-/reja sahifa 10 — kuniga 10 sahifa
-/vaqt 20:00 — eslatma vaqti
-/takror 2 — javob bo'lmasa har 2 soatda qayta so'rash (0 — so'ramaslik)
-/tugash 23 — shu soatdan keyin bugunga so'ramaslik
-/zona +5 — vaqt zonasi (UTC dan farq)
-
-<b>Hisobot:</b>
-/qoshil — ro'yxatga qo'shilish
-/oqidim 10 — bugun 10 sahifa o'qidim
-/sahifa 120 — hozir 120-sahifadaman (to'g'rilash)
-/men — mening holatim
-/holat — umumiy holat
-/qaytadan — kitob tugagach yangidan boshlash
-/chiq — ro'yxatdan chiqish
-
-Eslatmadagi tugmani bosish yoki eslatmaga javob qilib son yozish ham kifoya.";
+const WISHES: &[&str] = &[
+    "Kuningiz xayrli va unumli o'tsin!",
+    "Har bir sahifa — maqsad sari yana bir qadam. Siz uddalaysiz!",
+    "Oz-ozdan, lekin har kuni — eng katta kuch shunda.",
+    "Bugun ham bir-birimizga ilhom bo'laylik!",
+    "Sabr va izchillik — muvaffaqiyat kaliti. Omad!",
+    "Yangi kun — yangi imkoniyat. Boshladik!",
+    "Xotirjamlik va diqqat tilayman, o'qishingiz yengil bo'lsin!",
+    "Kecha qilganingizdan bugun bir qadam oldinda bo'ling!",
+];
 
 // ------------------------------------------------------------------ yordamchilar
 
@@ -73,9 +59,15 @@ fn pace_text(m: &Member, chat: &Chat, today: NaiveDate) -> String {
     let diff = m.current_page - m.expected_page(today, target, chat.total_pages);
     match diff {
         0 => "✅ aynan rejada".into(),
-        d if d > 0 => format!("✅ rejada ({d} sahifa oldinda)"),
+        d if d > 0 => format!("🚀 rejadan {d} sahifa oldinda"),
         d => format!("⚠️ rejadan {} sahifa ortda", -d),
     }
+}
+
+/// Kechagi kungacha to'planib qolgan qarz (sahifa).
+fn debt(m: &Member, chat: &Chat, today: NaiveDate) -> i64 {
+    let target = chat.daily_target();
+    (m.expected_page(today - Duration::days(1), target, chat.total_pages) - m.current_page).max(0)
 }
 
 fn parse_offset(s: &str) -> Option<i64> {
@@ -103,14 +95,16 @@ fn parse_time(s: &str) -> Option<String> {
     Some(t.format("%H:%M").to_string())
 }
 
-/// Shu daqiqada eslatma yuborish kerakmi? `Some(true)` — bugungi birinchi eslatma,
-/// `Some(false)` — takroriy eslatma, `None` — hozir emas.
+fn today_at(now: DateTime<FixedOffset>, hhmm: &str) -> Option<DateTime<FixedOffset>> {
+    let t = NaiveTime::parse_from_str(hhmm, "%H:%M").ok()?;
+    now.date_naive().and_time(t).and_local_timezone(*now.offset()).single()
+}
+
+/// Kechki so'rov kerakmi? `Some(true)` — bugungi birinchi, `Some(false)` — takroriy, `None` — hozir emas.
 pub fn reminder_due(chat: &Chat, now: DateTime<FixedOffset>) -> Option<bool> {
-    let t = NaiveTime::parse_from_str(&chat.remind_time, "%H:%M").ok()?;
-    let start = now.date_naive().and_time(t).and_local_timezone(*now.offset()).single()?;
-    let hour = chrono::Timelike::hour(&now) as i64;
-    let until = if chat.until_hour > chrono::Timelike::hour(&t) as i64 { chat.until_hour } else { 24 };
-    if now < start || hour >= until {
+    let start = today_at(now, &chat.remind_time)?;
+    let until = if chat.until_hour > start.hour() as i64 { chat.until_hour } else { 24 };
+    if now < start || now.hour() as i64 >= until {
         return None;
     }
     let last = chat.last_remind_at.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok());
@@ -122,16 +116,104 @@ pub fn reminder_due(chat: &Chat, now: DateTime<FixedOffset>) -> Option<bool> {
     }
 }
 
-fn reminder_keyboard(target: i64) -> Value {
-    let mut opts = vec![0, 1, 2, 5, 10, 20];
-    if target > 0 && !opts.contains(&target) {
-        opts.push(target);
-        opts.sort();
+/// Ertalabki vazifa xabari hozir yuborilishi kerakmi?
+pub fn morning_due(chat: &Chat, now: DateTime<FixedOffset>) -> bool {
+    let Some(start) = chat.morning_time.as_deref().and_then(|t| today_at(now, t)) else { return false };
+    let today = now.date_naive().format("%Y-%m-%d").to_string();
+    let evening = today_at(now, &chat.remind_time);
+    now >= start
+        && evening.map_or(true, |e| now < e || e <= start)
+        && chat.last_morning_on.as_deref() != Some(today.as_str())
+}
+
+// ------------------------------------------------------------------ klaviaturalar
+
+fn btn(text: &str, data: &str) -> Value {
+    json!({"text": text, "callback_data": data})
+}
+
+fn kb(rows: Vec<Vec<Value>>) -> Value {
+    json!({ "inline_keyboard": rows })
+}
+
+fn menu_kb() -> Value {
+    kb(vec![
+        vec![btn("📖 Bugun o'qidim", "m:read")],
+        vec![btn("👤 Holatim", "m:me"), btn("📊 Umumiy holat", "m:status")],
+        vec![btn("👥 Ishtirokchilar", "m:people"), btn("➕ Qo'shilish", "m:join")],
+        vec![btn("❓ Qanday ishlaydi", "m:help"), btn("⚙️ Sozlamalar", "m:set")],
+    ])
+}
+
+fn back_kb() -> Value {
+    kb(vec![vec![btn("⬅️ Menyu", "m:main")]])
+}
+
+fn read_kb(target: i64) -> Value {
+    let mut rows = Vec::new();
+    if target > 0 {
+        rows.push(vec![btn(&format!("✅ Vazifa bajarildi — {target} sahifa"), &format!("r:{target}"))]);
     }
-    let btn = |n: &i64| json!({"text": n.to_string(), "callback_data": format!("r:{n}")});
-    let small: Vec<Value> = opts.iter().filter(|n| **n <= 5).map(btn).collect();
-    let big: Vec<Value> = opts.iter().filter(|n| **n > 5).map(btn).collect();
-    json!({"inline_keyboard": [small, big, [{"text": "✍️ Boshqa son", "callback_data": "r:other"}]]})
+    let nums = |ns: &[i64]| ns.iter().map(|n| btn(&n.to_string(), &format!("r:{n}"))).collect::<Vec<_>>();
+    rows.push(nums(&[1, 2, 3, 5]));
+    rows.push(nums(&[10, 15, 20, 30]));
+    rows.push(vec![btn("✍️ Boshqa son", "r:other"), btn("❌ Bugun o'qimadim", "r:0")]);
+    kb(rows)
+}
+
+fn after_record_kb() -> Value {
+    kb(vec![vec![btn("👤 Holatim", "m:me"), btn("📊 Umumiy holat", "m:status")]])
+}
+
+fn settings_kb() -> Value {
+    kb(vec![
+        vec![btn("🎯 Reja", "s:plan"), btn("🌅 Ertalabki xabar", "s:morning")],
+        vec![btn("🌙 Kechki so'rov", "s:evening"), btn("🔁 Takror", "s:repeat")],
+        vec![btn("⬅️ Menyu", "m:main")],
+    ])
+}
+
+/// Tanlangan qiymat oldiga belgi qo'yadi.
+fn pick(label: &str, selected: bool) -> String {
+    if selected { format!("● {label}") } else { label.to_string() }
+}
+
+fn submenu_kb(chat: &Chat, what: &str) -> Value {
+    let back = vec![btn("⬅️ Orqaga", "m:set")];
+    match what {
+        "plan" => {
+            let sel = |m: &str, v: i64| chat.mode.as_deref() == Some(m) && chat.plan_value == Some(v);
+            let p = |m: &str, v: i64, l: &str| btn(&pick(l, sel(m, v)), &format!("plan:{m}:{v}"));
+            kb(vec![
+                vec![p("kun", 30, "30 kunda"), p("kun", 60, "60 kunda"), p("kun", 90, "90 kunda")],
+                vec![p("sahifa", 1, "Kuniga 1"), p("sahifa", 2, "Kuniga 2"), p("sahifa", 5, "Kuniga 5")],
+                vec![p("sahifa", 10, "Kuniga 10"), p("sahifa", 20, "Kuniga 20")],
+                back,
+            ])
+        }
+        "morning" => {
+            let cur = chat.morning_time.as_deref();
+            let t = |v: &str| btn(&pick(v, cur == Some(v)), &format!("set:morning:{v}"));
+            kb(vec![
+                vec![t("05:00"), t("05:30"), t("06:00")],
+                vec![t("07:00"), t("08:00"), t("09:00")],
+                vec![btn(&pick("🔕 O'chirish", cur.is_none()), "set:morning:off")],
+                back,
+            ])
+        }
+        "evening" => {
+            let t = |v: &str| btn(&pick(v, chat.remind_time == v), &format!("set:evening:{v}"));
+            kb(vec![vec![t("19:00"), t("20:00"), t("21:00")], vec![t("21:30"), t("22:00")], back])
+        }
+        _ => {
+            let r = |h: i64, l: &str| btn(&pick(l, chat.repeat_hours == h), &format!("set:repeat:{h}"));
+            kb(vec![
+                vec![r(1, "Har 1 soatda"), r(2, "Har 2 soatda"), r(3, "Har 3 soatda")],
+                vec![r(0, "Qayta so'ramaslik")],
+                back,
+            ])
+        }
+    }
 }
 
 // ------------------------------------------------------------------ bot
@@ -146,6 +228,8 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 struct Ctx<'a> {
     chat: &'a ChatInfo,
     reply_to: Option<i64>,
+    /// Tugma bosilgan xabar: menyu shu xabarning o'zida almashadi.
+    edit: Option<i64>,
 }
 
 struct Bot {
@@ -161,6 +245,14 @@ impl Bot {
 
     fn reply_markup(&self, cx: &Ctx, text: &str, markup: Value) -> R {
         self.api.send(cx.chat.id, text, cx.reply_to, Some(markup)).map_err(err)
+    }
+
+    /// Tugmadan kelgan bo'lsa o'sha xabarni almashtiradi, aks holda yangi xabar yuboradi.
+    fn show(&self, cx: &Ctx, text: &str, markup: Value) -> R {
+        match cx.edit {
+            Some(id) => self.api.edit(cx.chat.id, id, text, Some(markup)).map_err(err),
+            None => self.reply_markup(cx, text, markup),
+        }
     }
 
     fn chat(&self, cx: &Ctx) -> Result<Chat, String> {
@@ -197,7 +289,7 @@ impl Bot {
 
     fn on_message(&self, m: &Message) -> R {
         let (Some(text), Some(from)) = (m.text.as_deref(), m.from.as_ref()) else { return Ok(()) };
-        let cx = Ctx { chat: &m.chat, reply_to: Some(m.message_id) };
+        let cx = Ctx { chat: &m.chat, reply_to: Some(m.message_id), edit: None };
         let text = text.trim();
 
         if let Some(cmd_line) = text.strip_prefix('/') {
@@ -220,13 +312,13 @@ impl Bot {
     fn on_command(&self, cx: &Ctx, from: &User, cmd: &str, args: &[&str]) -> R {
         let arg_num = |i: usize| args.get(i).and_then(|s| s.parse::<i64>().ok());
         match cmd {
-            "start" | "help" | "yordam" => {
-                let chat = self.chat(cx)?;
-                let mut text = HELP.to_string();
-                if !chat.has_plan() {
-                    text.push_str("\n\n👉 Boshlash uchun: /kitob (sahifalar soni), keyin /sozlash.");
+            "start" | "menu" | "menyu" => self.menu(cx),
+            "help" | "yordam" => self.help(cx),
+            "sozlash" => {
+                if self.require_admin(cx, from.id)? {
+                    self.settings(cx)?;
                 }
-                self.reply(cx, &text)
+                Ok(())
             }
             "kitob" => {
                 if !self.require_admin(cx, from.id)? {
@@ -237,30 +329,18 @@ impl Bot {
                     Some(n) if (1..=MAX_PAGES).contains(&n) => {
                         self.db.set_chat(cx.chat.id, "total_pages", &n).map_err(err)?;
                         let chat = self.chat(cx)?;
-                        let next = if chat.has_plan() { String::new() } else { "\nEndi rejani tanlang: /sozlash".into() };
-                        self.reply(cx, &format!("✅ Kitob hajmi: {n} sahifa.{next}"))
+                        if chat.has_plan() {
+                            self.reply(cx, &format!("✅ Kitob hajmi: {n} sahifa."))
+                        } else {
+                            self.reply_markup(
+                                cx,
+                                &format!("✅ Kitob hajmi: {n} sahifa.\n\nEndi rejani tanlang 👇"),
+                                submenu_kb(&chat, "plan"),
+                            )
+                        }
                     }
-                    _ => self.reply(cx, "Masalan: /kitob 300 — kitob 300 sahifa"),
+                    _ => self.reply(cx, "Kitob necha sahifa? Masalan: <code>/kitob 300</code>"),
                 }
-            }
-            "sozlash" => {
-                if !self.require_admin(cx, from.id)? {
-                    return Ok(());
-                }
-                let chat = self.chat(cx)?;
-                let kb = json!({"inline_keyboard": [
-                    [{"text": "30 kunda tugatish", "callback_data": "plan:kun:30"}],
-                    [{"text": "60 kunda tugatish", "callback_data": "plan:kun:60"}],
-                    [{"text": "Kuniga 1 sahifa", "callback_data": "plan:sahifa:1"},
-                     {"text": "Kuniga 2 sahifa", "callback_data": "plan:sahifa:2"}],
-                    [{"text": "Kuniga 5 sahifa", "callback_data": "plan:sahifa:5"},
-                     {"text": "Kuniga 10 sahifa", "callback_data": "plan:sahifa:10"}],
-                ]});
-                let text = format!(
-                    "{}\n\nRejani tanlang yoki yozing: <code>/reja kun 40</code>, <code>/reja sahifa 3</code>",
-                    settings_text(&chat)
-                );
-                self.reply_markup(cx, &text, kb)
             }
             "reja" => {
                 if !self.require_admin(cx, from.id)? {
@@ -272,21 +352,27 @@ impl Bot {
                         let text = self.set_plan(cx.chat.id, mode, v)?;
                         self.reply(cx, &text)
                     }
-                    _ => self.reply(cx, "Masalan:\n/reja kun 30 — 30 kunda tugatish\n/reja sahifa 5 — kuniga 5 sahifa"),
+                    _ => {
+                        let chat = self.chat(cx)?;
+                        self.reply_markup(cx, "🎯 Rejani tanlang:", submenu_kb(&chat, "plan"))
+                    }
                 }
             }
-            "vaqt" => {
+            "vaqt" | "ertalab" => {
                 if !self.require_admin(cx, from.id)? {
                     return Ok(());
                 }
                 self.chat(cx)?;
-                match args.first().and_then(|s| parse_time(s)) {
-                    Some(t) => {
-                        self.db.set_chat(cx.chat.id, "remind_time", &t).map_err(err)?;
-                        self.db.set_chat(cx.chat.id, "last_remind_at", &Option::<String>::None).map_err(err)?;
-                        self.reply(cx, &format!("✅ Endi har kuni {t} da so'rayman."))
+                let what = if cmd == "vaqt" { "evening" } else { "morning" };
+                match args.first() {
+                    Some(v) => {
+                        let text = self.apply_setting(cx.chat.id, what, v)?;
+                        self.reply(cx, &text)
                     }
-                    None => self.reply(cx, "Masalan: /vaqt 20:00"),
+                    None => {
+                        let chat = self.chat(cx)?;
+                        self.reply_markup(cx, "Vaqtni tanlang:", submenu_kb(&chat, what))
+                    }
                 }
             }
             "takror" => {
@@ -294,17 +380,15 @@ impl Bot {
                     return Ok(());
                 }
                 self.chat(cx)?;
-                match arg_num(0) {
-                    Some(h) if (0..=12).contains(&h) => {
-                        self.db.set_chat(cx.chat.id, "repeat_hours", &h).map_err(err)?;
-                        let t = if h > 0 {
-                            format!("✅ Javob bo'lmasa har {h} soatda qayta so'rayman.")
-                        } else {
-                            "✅ Kuniga bir marta so'rayman.".into()
-                        };
-                        self.reply(cx, &t)
+                match args.first() {
+                    Some(v) => {
+                        let text = self.apply_setting(cx.chat.id, "repeat", v)?;
+                        self.reply(cx, &text)
                     }
-                    _ => self.reply(cx, "Masalan: /takror 2 (0 dan 12 gacha; 0 — qayta so'ramaslik)"),
+                    None => {
+                        let chat = self.chat(cx)?;
+                        self.reply_markup(cx, "Javob bo'lmasa qanchada qayta so'ray?", submenu_kb(&chat, "repeat"))
+                    }
                 }
             }
             "tugash" => {
@@ -317,7 +401,7 @@ impl Bot {
                         self.db.set_chat(cx.chat.id, "until_hour", &h).map_err(err)?;
                         self.reply(cx, &format!("✅ Soat {h}:00 dan keyin bugunga so'ramayman."))
                     }
-                    _ => self.reply(cx, "Masalan: /tugash 23"),
+                    _ => self.reply(cx, "Masalan: <code>/tugash 23</code>"),
                 }
             }
             "zona" => {
@@ -330,37 +414,22 @@ impl Bot {
                         self.db.set_chat(cx.chat.id, "utc_offset_min", &min).map_err(err)?;
                         self.reply(cx, &format!("✅ Vaqt zonasi: {}", format_offset(min)))
                     }
-                    None => self.reply(cx, "Masalan: /zona +5"),
+                    None => self.reply(cx, "Masalan: <code>/zona +5</code>"),
                 }
             }
-            "qoshil" => {
-                let chat = self.chat(cx)?;
-                let (m, new) =
-                    self.db.join(chat.id, from.id, &from.display_name(), now_in(&chat).date_naive()).map_err(err)?;
-                if new {
-                    self.reply(
-                        cx,
-                        &format!(
-                            "✅ {}, ro'yxatga qo'shildingiz.\nOldin boshlagan bo'lsangiz, qayerdaligingizni yozing: /sahifa 40",
-                            esc(&m.name)
-                        ),
-                    )
-                } else {
-                    self.reply(cx, &format!("Siz allaqachon ro'yxatdasiz. Hozir {}-sahifadasiz.", m.current_page))
-                }
-            }
+            "qoshil" => self.join(cx, from),
             "chiq" => {
                 let left = self.db.leave(cx.chat.id, from.id).map_err(err)?;
                 self.reply(cx, if left { "Ro'yxatdan chiqdingiz. Qaytish uchun /qoshil." } else { "Siz ro'yxatda emassiz." })
             }
             "oqidim" => match arg_num(0) {
                 Some(n) if (0..=MAX_PAGES).contains(&n) => self.record(cx, from, n),
-                _ => self.reply(cx, "Masalan: /oqidim 3"),
+                _ => self.ask_pages(cx, from),
             },
             "sahifa" => {
                 let chat = self.chat(cx)?;
                 if chat.total_pages <= 0 {
-                    return self.reply(cx, "Avval kitob hajmini kiriting: /kitob 300");
+                    return self.reply(cx, "Avval kitob hajmini kiriting: <code>/kitob 300</code>");
                 }
                 match arg_num(0) {
                     Some(p) if (0..=chat.total_pages).contains(&p) => {
@@ -369,13 +438,14 @@ impl Bot {
                         self.db.join(chat.id, from.id, &from.display_name(), today).map_err(err)?;
                         self.db.set_page(chat.id, from.id, p).map_err(err)?;
                         self.db.add_report(chat.id, from.id, today, 0, &now.to_rfc3339(), chat.total_pages).map_err(err)?;
-                        self.reply(cx, &format!("✅ Belgilandi: {p}-sahifa. Qoldi {} sahifa.", chat.total_pages - p))
+                        self.reply(cx, &format!("📍 Belgilandi: {p}-sahifa. Qoldi {} sahifa.", chat.total_pages - p))
                     }
-                    _ => self.reply(cx, &format!("Masalan: /sahifa 120 (0 dan {} gacha)", chat.total_pages)),
+                    _ => self.reply(cx, &format!("Hozir nechanchi sahifadasiz? Masalan: <code>/sahifa 120</code> (0–{})", chat.total_pages)),
                 }
             }
             "men" => self.cmd_me(cx, from),
-            "holat" => self.cmd_status(cx),
+            "holat" => self.status(cx),
+            "ishtirokchilar" => self.people(cx),
             "qaytadan" => self.restart(cx, from),
             _ => Ok(()),
         }
@@ -385,39 +455,224 @@ impl Bot {
         let (Some(msg), Some(data)) = (q.message.as_ref(), q.data.as_deref()) else {
             return self.api.answer_callback(&q.id, None, false).map_err(err);
         };
-        let cx = Ctx { chat: &msg.chat, reply_to: Some(msg.message_id) };
+        let answer = |text: Option<&str>, alert: bool| self.api.answer_callback(&q.id, text, alert).map_err(err);
+        // Menyu bo'limlari shu xabarning o'zida ochiladi; shaxsiy javoblar alohida xabar bo'ladi.
+        let inplace = Ctx { chat: &msg.chat, reply_to: None, edit: Some(msg.message_id) };
+        let reply = Ctx { chat: &msg.chat, reply_to: Some(msg.message_id), edit: None };
 
-        if let Some(rest) = data.strip_prefix("plan:") {
-            if !self.is_admin(&msg.chat, q.from.id) {
-                return self.api.answer_callback(&q.id, Some("Faqat adminlar uchun"), true).map_err(err);
+        let admin_only = data.starts_with("m:set") || data.starts_with("s:") || data.starts_with("plan:") || data.starts_with("set:");
+        if admin_only && !self.is_admin(&msg.chat, q.from.id) {
+            return answer(Some("Sozlamalar faqat guruh adminlari uchun"), true);
+        }
+
+        match data {
+            "m:main" => { answer(None, false)?; self.menu(&inplace) }
+            "m:help" => { answer(None, false)?; self.help(&inplace) }
+            "m:status" => { answer(None, false)?; self.status(&inplace) }
+            "m:people" => { answer(None, false)?; self.people(&inplace) }
+            "m:set" => { answer(None, false)?; self.settings(&inplace) }
+            "m:me" => { answer(None, false)?; self.cmd_me(&reply, &q.from) }
+            "m:join" => { answer(None, false)?; self.join(&reply, &q.from) }
+            "m:read" => { answer(None, false)?; self.ask_pages(&reply, &q.from) }
+            "r:other" => {
+                answer(None, false)?;
+                let text = format!(
+                    "✍️ {}, necha sahifa o'qidingiz? Shu xabarga javob qilib sonni yozing.",
+                    mention(q.from.id, &q.from.display_name())
+                );
+                let fr = json!({"force_reply": true, "selective": true, "input_field_placeholder": "masalan: 7"});
+                self.reply_markup(&reply, &text, fr)
             }
-            self.api.answer_callback(&q.id, None, false).map_err(err)?;
-            self.chat(&cx)?;
-            let (mode, v) = rest.split_once(':').unwrap_or(("", ""));
-            let text = self.set_plan(msg.chat.id, mode, v.parse().unwrap_or(0))?;
-            return self.api.edit(msg.chat.id, msg.message_id, &text).map_err(err);
+            "restart" => { answer(None, false)?; self.restart(&reply, &q.from) }
+            _ => {
+                if let Some(n) = data.strip_prefix("r:").and_then(|s| s.parse::<i64>().ok()) {
+                    let toast = if n == 0 { "Belgilandi".to_string() } else { format!("+{n} sahifa ✅") };
+                    answer(Some(&toast), false)?;
+                    return self.record(&reply, &q.from, n);
+                }
+                if let Some(what) = data.strip_prefix("s:") {
+                    answer(None, false)?;
+                    let chat = self.chat(&inplace)?;
+                    let title = match what {
+                        "plan" => "🎯 <b>Reja</b>\nKitobni necha kunda tugatamiz yoki kuniga necha sahifa o'qiymiz?",
+                        "morning" => "🌅 <b>Ertalabki xabar</b>\nHar tong shu vaqtda har kimga bugungi vazifasini yuboraman.",
+                        "evening" => "🌙 <b>Kechki so'rov</b>\nShu vaqtda bugun necha sahifa o'qilganini so'rayman.",
+                        _ => "🔁 <b>Takror</b>\nJavob bermaganlardan qanchada qayta so'ray?",
+                    };
+                    return self.show(&inplace, title, submenu_kb(&chat, what));
+                }
+                if let Some(rest) = data.strip_prefix("plan:") {
+                    let (mode, v) = rest.split_once(':').unwrap_or(("", ""));
+                    let text = self.set_plan(msg.chat.id, mode, v.parse().unwrap_or(0))?;
+                    answer(Some(text.lines().next().unwrap_or("")), false)?;
+                    return self.settings(&inplace);
+                }
+                if let Some(rest) = data.strip_prefix("set:") {
+                    let (what, v) = rest.split_once(':').unwrap_or(("", ""));
+                    self.chat(&inplace)?;
+                    let text = self.apply_setting(msg.chat.id, what, v)?;
+                    answer(Some(&text), false)?;
+                    return self.settings(&inplace);
+                }
+                answer(None, false)
+            }
         }
-        if data == "r:other" {
-            self.api.answer_callback(&q.id, None, false).map_err(err)?;
-            let text = format!(
-                "{}, necha sahifa o'qidingiz? Shu xabarga javob qilib sonni yozing.",
-                mention(q.from.id, &q.from.display_name())
+    }
+
+    // ---------- ko'rinishlar
+
+    fn menu(&self, cx: &Ctx) -> R {
+        let chat = self.chat(cx)?;
+        let members = self.db.members(chat.id).map_err(err)?;
+        let today = now_in(&chat).date_naive();
+        let pending = self.db.pending(chat.id, today, chat.total_pages.max(1)).map_err(err)?.len();
+        let mut t = String::from("📚 <b>Kunlik o'qish</b>\n\n");
+        if chat.has_plan() {
+            t.push_str(&format!("🎯 Reja: {}\n", chat.plan_text()));
+            t.push_str(&format!("👥 Ishtirokchilar: {}\n", members.len()));
+            if !members.is_empty() {
+                t.push_str(&format!("✅ Bugun belgilagan: {}/{}\n", members.len() - pending, members.len()));
+            }
+            t.push_str("\nKerakli bo'limni tanlang 👇");
+        } else {
+            t.push_str(
+                "Boshlash uchun admin kitob hajmini yozsin:\n<code>/kitob 300</code>\nkeyin ⚙️ Sozlamalar → 🎯 Reja.",
             );
-            let fr = json!({"force_reply": true, "selective": true, "input_field_placeholder": "masalan: 3"});
-            return self.reply_markup(&cx, &text, fr);
         }
-        if let Some(n) = data.strip_prefix("r:").and_then(|s| s.parse::<i64>().ok()) {
-            self.api.answer_callback(&q.id, Some(&format!("{n} sahifa qabul qilindi")), false).map_err(err)?;
-            return self.record(&cx, &q.from, n);
+        self.show(cx, &t, menu_kb())
+    }
+
+    fn help(&self, cx: &Ctx) -> R {
+        let chat = self.chat(cx)?;
+        let mut steps = vec!["<b>➕ Qo'shilish</b> tugmasini bosing — ro'yxatga kirasiz.".to_string()];
+        if let Some(m) = &chat.morning_time {
+            steps.push(format!("Har tong <b>{m}</b> da bugungi vazifangizni yuboraman."));
         }
-        if data == "restart" {
-            self.api.answer_callback(&q.id, None, false).map_err(err)?;
-            return self.restart(&cx, &q.from);
+        steps.push(format!(
+            "Kechqurun <b>{}</b> da so'rayman — o'qigan sahifangiz sonini tugma bilan belgilang.",
+            chat.remind_time
+        ));
+        if chat.repeat_hours > 0 {
+            steps.push(format!("Javob bermasangiz, har {} soatda eslatib turaman.", chat.repeat_hours));
         }
-        self.api.answer_callback(&q.id, None, false).map_err(err)
+        steps.push("Qayerga kelganingizni o'zim eslab qolaman va qancha qolganini aytaman.".into());
+        let digits = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣"];
+        let mut t = String::from("❓ <b>Qanday ishlaydi</b>\n\n");
+        for (i, s) in steps.iter().enumerate() {
+            t.push_str(&format!("{} {s}\n", digits[i]));
+        }
+        t.push_str(
+            "\n💡 Oldin boshlagan bo'lsangiz, qayerdaligingizni yozing: <code>/sahifa 120</code>\n\
+             💡 Istalgan payt belgilash: <b>📖 Bugun o'qidim</b> tugmasi yoki <code>/oqidim 5</code>\n\
+             💡 Menyuni qayta ochish: /menu",
+        );
+        self.show(cx, &t, back_kb())
+    }
+
+    fn settings(&self, cx: &Ctx) -> R {
+        let chat = self.chat(cx)?;
+        let book = if chat.total_pages > 0 { format!("{} sahifa", chat.total_pages) } else { "kiritilmagan".into() };
+        let morning = chat.morning_time.clone().unwrap_or_else(|| "o'chirilgan".into());
+        let repeat = if chat.repeat_hours > 0 { format!("har {} soatda", chat.repeat_hours) } else { "yo'q".into() };
+        let t = format!(
+            "⚙️ <b>Sozlamalar</b>\n\n\
+             📘 Kitob: {book}\n\
+             🎯 Reja: {}\n\
+             🌅 Ertalabki xabar: {morning}\n\
+             🌙 Kechki so'rov: {}\n\
+             🔁 Qayta so'rash: {repeat} (soat {}:00 gacha)\n\
+             🕐 Vaqt zonasi: {}\n\n\
+             <i>Kitob hajmini o'zgartirish: /kitob 300</i>",
+            chat.plan_text(),
+            chat.remind_time,
+            chat.until_hour,
+            format_offset(chat.utc_offset_min)
+        );
+        self.show(cx, &t, settings_kb())
+    }
+
+    fn status(&self, cx: &Ctx) -> R {
+        let chat = self.chat(cx)?;
+        let total = chat.total_pages;
+        let members = self.db.members(chat.id).map_err(err)?;
+        let back = kb(vec![vec![btn("🔄 Yangilash", "m:status"), btn("⬅️ Menyu", "m:main")]]);
+        if members.is_empty() {
+            return self.show(cx, "Hali hech kim qo'shilmagan. <b>➕ Qo'shilish</b> tugmasini bosing.", menu_kb());
+        }
+        let today = now_in(&chat).date_naive();
+        let mut lines = vec![format!("📊 <b>Umumiy holat</b>\n🎯 {}", chat.plan_text()), String::new()];
+        let mut answered = 0;
+        for (i, m) in members.iter().enumerate() {
+            let p = self.db.pages_on(chat.id, m.user_id, today).map_err(err)?;
+            if p.is_some() {
+                answered += 1;
+            }
+            let place = match i {
+                0 => "🥇".to_string(),
+                1 => "🥈".to_string(),
+                2 => "🥉".to_string(),
+                _ => format!("{}.", i + 1),
+            };
+            let mark = p.map(|p| format!("bugun +{p} ✅")).unwrap_or_else(|| "bugun ⏳".into());
+            let done = if m.finished_count > 0 { format!(" 🏅×{}", m.finished_count) } else { String::new() };
+            lines.push(format!(
+                "{place} <b>{}</b>{done} — {}/{} sahifa\n     {} {}% · {mark}",
+                esc(&m.name),
+                m.current_page,
+                total,
+                progress_bar(m, total),
+                m.percent(total),
+            ));
+            let pace = pace_text(m, &chat, today);
+            if !pace.is_empty() {
+                lines.push(format!("     {pace}"));
+            }
+        }
+        lines.push(String::new());
+        lines.push(format!("✅ Bugun belgilagan: {answered}/{}", members.len()));
+        self.show(cx, &lines.join("\n"), back)
+    }
+
+    fn people(&self, cx: &Ctx) -> R {
+        let chat = self.chat(cx)?;
+        let members = self.db.members(chat.id).map_err(err)?;
+        let mut t = format!("👥 <b>Ishtirokchilar</b> ({})\n\n", members.len());
+        if members.is_empty() {
+            t.push_str("Hali hech kim yo'q. Birinchi bo'ling! 🙂\n");
+        }
+        for (i, m) in members.iter().enumerate() {
+            t.push_str(&format!("{}. {} — {}-sahifa\n", i + 1, esc(&m.name), m.current_page));
+        }
+        t.push_str("\nQo'shilish uchun <b>➕ Qo'shilish</b> tugmasini bosing.");
+        let k = kb(vec![vec![btn("➕ Qo'shilish", "m:join"), btn("⬅️ Menyu", "m:main")]]);
+        self.show(cx, &t, k)
     }
 
     // ---------- amallar
+
+    fn join(&self, cx: &Ctx, user: &User) -> R {
+        let chat = self.chat(cx)?;
+        let (m, new) = self.db.join(chat.id, user.id, &user.display_name(), now_in(&chat).date_naive()).map_err(err)?;
+        if new {
+            let mut t = format!("🎉 {} ishtirokchilar safiga qo'shildi!\n", mention(user.id, &m.name));
+            if chat.has_plan() {
+                t.push_str(&format!("🎯 Kunlik vazifa: <b>{} sahifa</b>\n", chat.daily_target()));
+            }
+            t.push_str("\nOldin boshlagan bo'lsangiz, qayerdaligingizni yozing: <code>/sahifa 40</code>");
+            self.reply(cx, &t)
+        } else {
+            self.reply(
+                cx,
+                &format!("{}, siz allaqachon ro'yxatdasiz 🙂 Hozir {}-sahifadasiz.", esc(&m.name), m.current_page),
+            )
+        }
+    }
+
+    fn ask_pages(&self, cx: &Ctx, user: &User) -> R {
+        let chat = self.chat(cx)?;
+        let t = format!("📖 {}, bugun necha sahifa o'qidingiz?", mention(user.id, &user.display_name()));
+        self.reply_markup(cx, &t, read_kb(chat.daily_target()))
+    }
 
     fn set_plan(&self, chat_id: i64, mode: &str, v: i64) -> Result<String, String> {
         let chat = self.db.chat(chat_id, None).map_err(err)?;
@@ -434,18 +689,46 @@ impl Bot {
         }
         self.db.set_plan(chat_id, mode, v).map_err(err)?;
         let chat = self.db.chat(chat_id, None).map_err(err)?;
-        Ok(format!(
-            "✅ Reja: {}.\nHar kuni {} da so'rayman. Hisobot beradiganlar /qoshil ni bossin.",
-            chat.plan_text(),
-            chat.remind_time
-        ))
+        Ok(format!("✅ Reja: {}.\nIshtirokchilar /menu dagi ➕ Qo'shilish tugmasini bossin.", chat.plan_text()))
     }
 
-    /// /oqidim, son bilan javob va eslatma tugmalari uchun umumiy.
+    /// what: morning | evening | repeat
+    fn apply_setting(&self, chat_id: i64, what: &str, v: &str) -> Result<String, String> {
+        let e = |x: rusqlite::Error| x.to_string();
+        match what {
+            "morning" if v == "off" || v == "yoq" => {
+                self.db.set_chat(chat_id, "morning_time", &Option::<String>::None).map_err(e)?;
+                Ok("🔕 Ertalabki xabar o'chirildi".into())
+            }
+            "morning" | "evening" => match parse_time(v) {
+                Some(t) => {
+                    if what == "morning" {
+                        self.db.set_chat(chat_id, "morning_time", &t).map_err(e)?;
+                        Ok(format!("🌅 Ertalabki xabar: har kuni {t}"))
+                    } else {
+                        self.db.set_chat(chat_id, "remind_time", &t).map_err(e)?;
+                        self.db.set_chat(chat_id, "last_remind_at", &Option::<String>::None).map_err(e)?;
+                        Ok(format!("🌙 Kechki so'rov: har kuni {t}"))
+                    }
+                }
+                None => Ok("Vaqtni shunday yozing: 06:00".into()),
+            },
+            "repeat" => match v.parse::<i64>() {
+                Ok(h) if (0..=12).contains(&h) => {
+                    self.db.set_chat(chat_id, "repeat_hours", &h).map_err(e)?;
+                    Ok(if h > 0 { format!("🔁 Har {h} soatda qayta so'rayman") } else { "🔁 Qayta so'ramayman".into() })
+                }
+                _ => Ok("0 dan 12 gacha son yozing".into()),
+            },
+            _ => Ok(String::new()),
+        }
+    }
+
+    /// /oqidim, son bilan javob va tugmalar uchun umumiy.
     fn record(&self, cx: &Ctx, user: &User, pages: i64) -> R {
         let chat = self.chat(cx)?;
         if chat.total_pages <= 0 {
-            return self.reply(cx, "Avval kitob hajmini kiriting: /kitob 300");
+            return self.reply(cx, "Avval kitob hajmini kiriting: <code>/kitob 300</code>");
         }
         let total = chat.total_pages;
         let now = now_in(&chat);
@@ -460,30 +743,36 @@ impl Bot {
         let name = mention(user.id, &m.name);
 
         if m.current_page >= total {
-            let kb = json!({"inline_keyboard": [[{"text": "🔁 Yangidan boshlash", "callback_data": "restart"}]]});
+            let k = kb(vec![vec![btn("🔁 Yangidan boshlash", "restart")]]);
             let t = format!(
-                "🎉 {name}, tabriklayman! Kitobni oxirigacha tugatdingiz (bu {}-marta).",
+                "🎉🎉🎉\n{name}, tabriklayman! Kitobni oxirigacha tugatdingiz!\nBu sizning {}-marotaba tugatishingiz. Ajoyib natija! 🏆",
                 m.finished_count + 1
             );
-            return self.reply_markup(cx, &t, kb);
+            return self.reply_markup(cx, &t, k);
         }
 
+        let target = chat.daily_target();
         let mut t = if pages == 0 {
-            format!("{name}, tushunarli, bugun o'qilmadi. Hozir {}-sahifadasiz.", m.current_page)
+            format!("📝 {name}, bugun o'qilmadi deb belgiladim.\nHech gap yo'q — ertaga davom etamiz 💪\n")
         } else {
-            format!("✅ {name}: +{} sahifa. Hozir {}-sahifadasiz.", m.current_page - before, m.current_page)
+            let today_total = self.db.pages_on(chat.id, user.id, today).map_err(err)?.unwrap_or(0);
+            let mut s = format!("✅ <b>{name}</b> — bugun +{} sahifa\n", m.current_page - before);
+            if target > 0 && today_total >= target {
+                s.push_str("🌟 Bugungi vazifa bajarildi! Zo'r natija!\n");
+            }
+            s
         };
         t.push_str(&format!(
-            "\n{} {}% · qoldi {} sahifa",
+            "\n📍 Hozir: {}-sahifa\n{} {}%\n📚 Qoldi: {} sahifa",
+            m.current_page,
             progress_bar(&m, total),
             m.percent(total),
             m.remaining(total)
         ));
-        let target = chat.daily_target();
         if target > 0 {
             t.push_str(&format!(" (≈{} kun)\n{}", m.days_left(target, total), pace_text(&m, &chat, today)));
         }
-        self.reply(cx, &t)
+        self.reply_markup(cx, &t, after_record_kb())
     }
 
     fn restart(&self, cx: &Ctx, user: &User) -> R {
@@ -491,7 +780,7 @@ impl Bot {
         match self.db.member(chat.id, user.id).map_err(err)? {
             Some(m) if chat.total_pages > 0 && m.current_page >= chat.total_pages => {
                 self.db.restart(chat.id, user.id, now_in(&chat).date_naive()).map_err(err)?;
-                self.reply(cx, &format!("🔁 {}, yangidan boshlandi. Omad!", mention(user.id, &m.name)))
+                self.reply(cx, &format!("🔁 {}, yangi bosqich boshlandi. Omad! 💪", mention(user.id, &m.name)))
             }
             _ => self.reply(cx, "Yangidan boshlash kitob tugagach bo'ladi. Sahifani to'g'rilash uchun: /sahifa 0"),
         }
@@ -502,71 +791,40 @@ impl Bot {
         let total = chat.total_pages;
         let m = match self.db.member(chat.id, user.id).map_err(err)? {
             Some(m) if m.active => m,
-            _ => return self.reply(cx, "Siz ro'yxatda emassiz. Qo'shilish: /qoshil"),
+            _ => {
+                let k = kb(vec![vec![btn("➕ Qo'shilish", "m:join")]]);
+                return self.reply_markup(cx, "Siz hali ro'yxatda emassiz 🙂", k);
+            }
         };
         let today = now_in(&chat).date_naive();
         let today_pages = self.db.pages_on(chat.id, m.user_id, today).map_err(err)?;
         let mut lines = vec![
-            format!("👤 <b>{}</b>", esc(&m.name)),
-            format!("Sahifa: {} / {}", m.current_page, total),
+            format!("👤 <b>{}</b>\n", esc(&m.name)),
+            format!("📍 Sahifa: {} / {}", m.current_page, total),
             format!("{} {}%", progress_bar(&m, total), m.percent(total)),
-            format!("Qoldi: {} sahifa", m.remaining(total)),
+            format!("📚 Qoldi: {} sahifa", m.remaining(total)),
             format!(
-                "Bugun: {}",
-                today_pages.map(|p| p.to_string()).unwrap_or_else(|| "— hali javob bermadingiz".into())
+                "📅 Bugun: {}",
+                today_pages.map(|p| format!("+{p} sahifa ✅")).unwrap_or_else(|| "hali belgilanmagan ⏳".into())
             ),
         ];
         let target = chat.daily_target();
         if target > 0 {
             let finish = today + Duration::days(m.days_left(target, total));
-            lines.push(format!("Reja bo'yicha tugash: ≈{}", finish.format("%d.%m.%Y")));
+            lines.push(format!("🏁 Taxminiy tugash: {}", finish.format("%d.%m.%Y")));
             lines.push(pace_text(&m, &chat, today));
         }
         if m.finished_count > 0 {
-            lines.push(format!("Tugatilgan: {} marta", m.finished_count));
+            lines.push(format!("🏅 Tugatilgan: {} marta", m.finished_count));
         }
-        self.reply(cx, &lines.join("\n"))
+        let k = if today_pages.is_none() { Some(kb(vec![vec![btn("📖 Bugun o'qidim", "m:read")]])) } else { None };
+        match k {
+            Some(k) => self.reply_markup(cx, &lines.join("\n"), k),
+            None => self.reply(cx, &lines.join("\n")),
+        }
     }
 
-    fn cmd_status(&self, cx: &Ctx) -> R {
-        let chat = self.chat(cx)?;
-        let total = chat.total_pages;
-        let members = self.db.members(chat.id).map_err(err)?;
-        if members.is_empty() {
-            return self.reply(cx, "Hali hech kim qo'shilmagan. /qoshil");
-        }
-        let today = now_in(&chat).date_naive();
-        let mut lines = vec![format!("📊 <b>Umumiy holat</b> — {}", chat.plan_text()), String::new()];
-        let mut answered = 0;
-        for (i, m) in members.iter().enumerate() {
-            let p = self.db.pages_on(chat.id, m.user_id, today).map_err(err)?;
-            if p.is_some() {
-                answered += 1;
-            }
-            let mark = p.map(|p| format!("bugun {p} ✅")).unwrap_or_else(|| "bugun ⏳".into());
-            let done = if m.finished_count > 0 { format!(" · 🏅{}", m.finished_count) } else { String::new() };
-            lines.push(format!(
-                "{}. <b>{}</b> — {}/{} ({}%), qoldi {} · {}{}",
-                i + 1,
-                esc(&m.name),
-                m.current_page,
-                total,
-                m.percent(total),
-                m.remaining(total),
-                mark,
-                done
-            ));
-            let pace = pace_text(m, &chat, today);
-            if !pace.is_empty() {
-                lines.push(format!("    {pace}"));
-            }
-        }
-        lines.push(String::new());
-        lines.push(format!("Bugun javob berdi: {answered}/{}", members.len()));
-        self.reply(cx, &lines.join("\n"))
-    }
-
-    // ---------- eslatmalar
+    // ---------- avtomatik xabarlar
 
     fn tick(&self) {
         let chats = match self.db.chats_with_plan() {
@@ -574,51 +832,74 @@ impl Bot {
             Err(e) => return eprintln!("xato: {e}"),
         };
         for chat in chats {
-            match self.remind(&chat) {
+            let res = self.morning(&chat).and_then(|_| self.evening(&chat));
+            match res {
                 Ok(()) => {}
                 Err(ApiError::Forbidden) => {
                     eprintln!("{}: bot chatdan chiqarilgan, eslatmalar o'chirildi", chat.id);
                     let _ = self.db.set_chat(chat.id, "mode", &Option::<String>::None);
                 }
-                Err(e) => eprintln!("{}: eslatma yuborilmadi: {e}", chat.id),
+                Err(e) => eprintln!("{}: xabar yuborilmadi: {e}", chat.id),
             }
         }
     }
 
-    fn remind(&self, chat: &Chat) -> Result<(), ApiError> {
+    fn morning(&self, chat: &Chat) -> Result<(), ApiError> {
+        let now = now_in(chat);
+        if !morning_due(chat, now) {
+            return Ok(());
+        }
+        let today = now.date_naive();
+        let dberr = |e: rusqlite::Error| ApiError::Other(e.to_string());
+        // Avval belgilab qo'yamiz: xato bo'lsa ham bir kunda ikki marta yubormaslik uchun.
+        self.db.set_chat(chat.id, "last_morning_on", &today.format("%Y-%m-%d").to_string()).map_err(dberr)?;
+
+        let total = chat.total_pages;
+        let target = chat.daily_target();
+        let members: Vec<Member> =
+            self.db.members(chat.id).map_err(dberr)?.into_iter().filter(|m| m.current_page < total).collect();
+        if members.is_empty() {
+            return Ok(());
+        }
+        let mut t = String::from("🌅 <b>Xayrli tong!</b>\n\n📋 Bugungi vazifalar:\n");
+        for m in &members {
+            let d = debt(m, chat, today);
+            let pages = (target + d).min(m.remaining(total));
+            let from = m.current_page + 1;
+            let to = m.current_page + pages;
+            t.push_str(&format!("• {} — <b>{pages} sahifa</b> ({from}–{to})", mention(m.user_id, &m.name)));
+            if d > 0 {
+                t.push_str(&format!(" · {d} tasi kechagidan"));
+            }
+            t.push('\n');
+        }
+        let wish = WISHES[today.ordinal0() as usize % WISHES.len()];
+        t.push_str(&format!("\n💫 {wish}\n\n🌙 Kechqurun {} da natijani so'rayman.", chat.remind_time));
+        let k = kb(vec![vec![btn("📖 O'qidim — belgilash", "m:read")]]);
+        self.api.send(chat.id, &t, None, Some(k))
+    }
+
+    fn evening(&self, chat: &Chat) -> Result<(), ApiError> {
         let now = now_in(chat);
         let Some(first) = reminder_due(chat, now) else { return Ok(()) };
-        let pending = self
-            .db
-            .pending(chat.id, now.date_naive(), chat.total_pages)
-            .map_err(|e| ApiError::Other(e.to_string()))?;
+        let dberr = |e: rusqlite::Error| ApiError::Other(e.to_string());
+        let pending = self.db.pending(chat.id, now.date_naive(), chat.total_pages).map_err(dberr)?;
         if pending.is_empty() {
             return Ok(());
         }
         let names: Vec<String> = pending.iter().map(|m| mention(m.user_id, &m.name)).collect();
         let names = names.join(", ");
-        let mut text = if first {
-            format!("📚 Bugungi maqsad: <b>{} sahifa</b>.\n{names}\nBugun necha sahifa o'qidingiz?", chat.daily_target())
+        let text = if first {
+            format!(
+                "🌙 <b>Kun yakunlanmoqda</b>\n\n{names}\nBugun necha sahifa o'qidingiz? 📖\n🎯 Vazifa: {} sahifa\n\nPastdagi tugmani bosing 👇",
+                chat.daily_target()
+            )
         } else {
-            format!("⏰ Yana eslataman: {names}\nBugun necha sahifa o'qidingiz? Javobingizni kutyapman.")
+            format!("⏰ <b>Yana bir eslatma</b>\n\n{names}\nBugungi natijangizni belgilab qo'ying 🙂 👇")
         };
-        text.push_str("\n\nTugmani bosing yoki shu xabarga javob qilib son yozing.");
-        self.api.send(chat.id, &text, None, Some(reminder_keyboard(chat.daily_target())))?;
-        self.db
-            .set_chat(chat.id, "last_remind_at", &now.to_rfc3339())
-            .map_err(|e| ApiError::Other(e.to_string()))
+        self.api.send(chat.id, &text, None, Some(read_kb(chat.daily_target())))?;
+        self.db.set_chat(chat.id, "last_remind_at", &now.to_rfc3339()).map_err(dberr)
     }
-}
-
-fn settings_text(chat: &Chat) -> String {
-    let repeat = if chat.repeat_hours > 0 { format!("har {} soatda", chat.repeat_hours) } else { "qayta so'ramaydi".into() };
-    format!(
-        "⚙️ <b>Sozlamalar</b>\nReja: {}\nEslatma: har kuni {} da, javob bo'lmasa {repeat}, soat {}:00 gacha\nVaqt zonasi: {}",
-        chat.plan_text(),
-        chat.remind_time,
-        chat.until_hour,
-        format_offset(chat.utc_offset_min)
-    )
 }
 
 fn main() {
@@ -644,6 +925,16 @@ fn main() {
             }
         }
     };
+    let _ = api.set_commands(&[
+        ("menu", "📚 Asosiy menyu"),
+        ("oqidim", "📖 Bugun o'qiganimni belgilash"),
+        ("men", "👤 Mening holatim"),
+        ("holat", "📊 Umumiy holat"),
+        ("ishtirokchilar", "👥 Ishtirokchilar"),
+        ("qoshil", "➕ Qo'shilish"),
+        ("yordam", "❓ Qanday ishlaydi"),
+        ("sozlash", "⚙️ Sozlamalar (admin)"),
+    ]);
     let bot = Bot { api, db, me };
     eprintln!("Bot ishga tushdi");
 
@@ -684,6 +975,8 @@ mod tests {
             until_hour: 23,
             utc_offset_min: 300,
             last_remind_at: None,
+            morning_time: Some("06:00".into()),
+            last_morning_on: None,
         }
     }
 
@@ -706,6 +999,20 @@ mod tests {
     }
 
     #[test]
+    fn morning_schedule() {
+        let mut c = chat();
+        assert!(!morning_due(&c, at("2026-12-11T05:59:00+05:00")));
+        assert!(morning_due(&c, at("2026-12-11T06:00:00+05:00")));
+        assert!(morning_due(&c, at("2026-12-11T13:00:00+05:00")));
+        assert!(!morning_due(&c, at("2026-12-11T20:30:00+05:00")));
+        c.last_morning_on = Some("2026-12-11".into());
+        assert!(!morning_due(&c, at("2026-12-11T07:00:00+05:00")));
+        assert!(morning_due(&c, at("2026-12-12T06:01:00+05:00")));
+        c.morning_time = None;
+        assert!(!morning_due(&c, at("2026-12-12T06:01:00+05:00")));
+    }
+
+    #[test]
     fn plan_math() {
         let c = chat();
         assert_eq!(c.daily_target(), 21);
@@ -718,10 +1025,13 @@ mod tests {
             active: true,
         };
         let day2 = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let day3 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
         assert_eq!(m.expected_page(day2, 21, 604), 42);
         assert_eq!(m.remaining(604), 583);
         assert_eq!(m.days_left(21, 604), 28);
         assert_eq!(pace_text(&m, &c, day2), "⚠️ rejadan 21 sahifa ortda");
+        assert_eq!(debt(&m, &c, day2), 0);
+        assert_eq!(debt(&m, &c, day3), 21);
     }
 
     #[test]
@@ -754,5 +1064,6 @@ mod tests {
         assert_eq!((m.current_page, m.finished_count), (0, 1));
         assert!(db.leave(-1, 2).unwrap());
         assert_eq!(db.members(-1).unwrap().len(), 1);
+        assert_eq!(db.chat(-1, None).unwrap().morning_time.as_deref(), Some("06:00"));
     }
 }

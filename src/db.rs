@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS chats (
     repeat_hours   INTEGER NOT NULL DEFAULT 2,
     until_hour     INTEGER NOT NULL DEFAULT 23,
     utc_offset_min INTEGER NOT NULL DEFAULT 300,
-    last_remind_at TEXT
+    last_remind_at TEXT,
+    morning_time   TEXT DEFAULT '06:00',
+    last_morning_on TEXT
 );
 CREATE TABLE IF NOT EXISTS members (
     chat_id        INTEGER NOT NULL,
@@ -54,6 +56,9 @@ pub struct Chat {
     pub until_hour: i64,
     pub utc_offset_min: i64,
     pub last_remind_at: Option<String>,
+    /// Ertalabki vazifa xabari vaqti; `None` — o'chirilgan.
+    pub morning_time: Option<String>,
+    pub last_morning_on: Option<String>,
 }
 
 impl Chat {
@@ -68,6 +73,8 @@ impl Chat {
             until_hour: r.get("until_hour")?,
             utc_offset_min: r.get("utc_offset_min")?,
             last_remind_at: r.get("last_remind_at")?,
+            morning_time: r.get("morning_time")?,
+            last_morning_on: r.get("last_morning_on")?,
         })
     }
 
@@ -151,6 +158,9 @@ impl Db {
         let c = Connection::open(path)?;
         c.execute_batch("PRAGMA journal_mode=WAL;")?;
         c.execute_batch(SCHEMA)?;
+        // Eski bazalar uchun yangi ustunlar (bor bo'lsa xato beradi — e'tiborsiz).
+        let _ = c.execute("ALTER TABLE chats ADD COLUMN morning_time TEXT DEFAULT '06:00'", []);
+        let _ = c.execute("ALTER TABLE chats ADD COLUMN last_morning_on TEXT", []);
         Ok(Db { c })
     }
 

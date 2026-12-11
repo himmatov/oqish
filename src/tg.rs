@@ -154,9 +154,27 @@ impl Api {
         self.call::<Value>("sendMessage", body).map(|_| ())
     }
 
-    pub fn edit(&self, chat_id: i64, message_id: i64, text: &str) -> ApiResult<()> {
-        let body = json!({"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML"});
-        self.call::<Value>("editMessageText", body).map(|_| ())
+    pub fn edit(&self, chat_id: i64, message_id: i64, text: &str, markup: Option<Value>) -> ApiResult<()> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": true},
+        });
+        if let Some(m) = markup {
+            body["reply_markup"] = m;
+        }
+        match self.call::<Value>("editMessageText", body) {
+            // Matn o'zgarmagan bo'lsa Telegram xato qaytaradi — bu xato emas.
+            Err(ApiError::Other(e)) if e.contains("not modified") => Ok(()),
+            r => r.map(|_| ()),
+        }
+    }
+
+    pub fn set_commands(&self, commands: &[(&str, &str)]) -> ApiResult<()> {
+        let list: Vec<Value> = commands.iter().map(|(c, d)| json!({"command": c, "description": d})).collect();
+        self.call::<bool>("setMyCommands", json!({"commands": list})).map(|_| ())
     }
 
     pub fn answer_callback(&self, id: &str, text: Option<&str>, alert: bool) -> ApiResult<()> {
